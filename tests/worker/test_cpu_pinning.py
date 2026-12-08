@@ -13,9 +13,9 @@
 # limitations under the License.
 
 import base64
+import errno
 import gzip
 import hashlib
-import errno
 import logging
 import os
 import subprocess

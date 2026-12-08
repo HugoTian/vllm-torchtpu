@@ -1279,7 +1279,9 @@ def test_kv_connector_handshake_metadata_raises_while_registration_pending(
 
 def test_warmup_pins_cpus_only_when_the_config_turns_it_on(monkeypatch):
     applied = []
-    monkeypatch.setattr(cpu_pinning, "apply", lambda *args: applied.append(args))
+    monkeypatch.setattr(
+        cpu_pinning, "apply", lambda *args, **_kwargs: applied.append(args)
+    )
 
     def worker(pin, numa_bind=False):
         return _warmup_worker(
