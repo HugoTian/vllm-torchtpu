@@ -30,6 +30,7 @@ import re
 import socket
 import time
 import types
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -37,6 +38,11 @@ import msgspec
 
 from vllm_torchtpu import envs
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.telemetry.recall_wait import (
+    RECALL_OPT_IN_ARG_KEY,
+    pop_recall_telemetry_from_output,
+    recall_payload_to_kv_entries,
+)
 
 logger = init_logger(__name__)
 
@@ -68,7 +74,7 @@ _SPAN_ATTRS: contextvars.ContextVar[dict[str, Any] | None] = contextvars.Context
 )
 
 
-def _join(entries: dict[str, object]) -> str:
+def _join(entries: Mapping[str, object]) -> str:
     return ";".join(f"{k}={v}" for k, v in entries.items() if v is not None)
 
 
@@ -150,6 +156,7 @@ class _Facts:
     nokey: bool = False
     dp: int | None = None
     loc_ext: str | None = None
+    recall: dict[str, Any] | None = None
     emitted: bool = False
 
 
@@ -243,6 +250,10 @@ def _span_attributes(
         parts.append(f"pm={preemptions}")
     if facts.tail:
         parts.append(facts.tail)
+    if not before_output:
+        recall_entries = recall_payload_to_kv_entries(facts.recall)
+        if recall_entries:
+            parts.append(_join(recall_entries))
     if facts.nokey or engine is None:
         parts.append("ph=nokey" if facts.nokey else "ph=degraded")
     parts.append("end")
@@ -356,6 +367,17 @@ def _patch_output_processor(
             # echoes trace_headers on every output.
             filtered = {k: v for k, v in headers.items() if k not in agent_headers}
             request.trace_headers = filtered or None
+        if (
+            envs.VLLM_TPU_AGENTIC_TELEMETRY
+            and self.tracing_enabled
+            and (sp := request.sampling_params) is not None
+        ):
+            extra = sp.extra_args
+            sp.extra_args = (
+                {RECALL_OPT_IN_ARG_KEY: 1}
+                if extra is None
+                else {**extra, RECALL_OPT_IN_ARG_KEY: 1}
+            )
         orig_add(self, request, *args, **kwargs)
         req_state = self.request_states.get(request.request_id)
         if (
@@ -371,13 +393,25 @@ def _patch_output_processor(
     def process_outputs(self, engine_core_outputs: list[Any], *args, **kwargs):
         if self.tracing_enabled:
             # Upstream reads PrefillStats on a request's first output only and
-            # keeps just the total; keep the local/external split.
+            # keeps just the total; keep the local/external split and strip the
+            # internal recall wire payload before RequestOutput construction.
             for out in engine_core_outputs:
-                if (stats := out.prefill_stats) is None:
+                stats = out.prefill_stats
+                has_kv_params = out.kv_transfer_params is not None
+                if stats is None and not has_kv_params:
                     continue
                 req_state = self.request_states.get(out.request_id)
+                if has_kv_params:
+                    recall = pop_recall_telemetry_from_output(out)
+                    if (
+                        recall is not None
+                        and req_state is not None
+                        and req_state._tpu_facts is not None
+                    ):
+                        req_state._tpu_facts.recall = recall
                 if (
-                    req_state is not None
+                    stats is not None
+                    and req_state is not None
                     and req_state.is_prefilling
                     and req_state._tpu_facts is not None
                 ):
