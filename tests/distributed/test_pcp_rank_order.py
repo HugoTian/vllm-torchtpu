@@ -411,17 +411,27 @@ def test_preserve_dcp_order_false_leaves_unsorted_dcp_untouched():
 # --- verify_pcp_topology_order ---------------------------------------------
 
 
-def _patch_groups(monkeypatch, *, rank, pcp=None, tp=None):
+def _patch_groups(
+    monkeypatch, *, rank, pcp=None, tp=None, dcp=None, ep=None, eplb=None
+):
     """Point the verifier at synthetic groups without a live torch world."""
     import torch.distributed as dist
     from vllm.distributed import parallel_state
 
     monkeypatch.setattr(dist, "get_rank", lambda: rank)
-    for name, ranks in (("get_pcp_group", pcp), ("get_tp_group", tp)):
+    for name, ranks in (
+        ("get_pcp_group", pcp),
+        ("get_tp_group", tp),
+        ("get_dcp_group", dcp),
+        ("get_ep_group", ep),
+        ("get_eplb_group", eplb),
+    ):
         monkeypatch.setattr(
             parallel_state,
             name,
-            lambda ranks=ranks: SimpleNamespace(ranks=ranks),
+            lambda ranks=ranks: SimpleNamespace(
+                ranks=ranks, device_group=None, cpu_group=None
+            ),
             raising=False,
         )
 
@@ -442,14 +452,49 @@ def test_verify_does_nothing_when_no_order_was_applied(monkeypatch):
 
 
 def test_verify_accepts_the_order_it_asked_for(monkeypatch):
-    _patch_groups(monkeypatch, rank=6, pcp=[0, 1, 6, 7, 4, 5, 2, 3], tp=[6])
+    _patch_groups(
+        monkeypatch,
+        rank=6,
+        pcp=[0, 1, 6, 7, 4, 5, 2, 3],
+        tp=[6],
+        dcp=[4, 5, 6, 7],
+        ep=[0, 1, 2, 3, 4, 5, 6, 7],
+    )
 
     order_mod.verify_pcp_topology_order(
         {
             "pcp": [[0, 1, 6, 7, 4, 5, 2, 3]],
             "tp": [[r] for r in range(8)],
+            "dcp": [[0, 1, 2, 3], [4, 5, 6, 7]],
+            "ep": [[0, 1, 2, 3, 4, 5, 6, 7]],
         }
     )
+
+
+@pytest.mark.parametrize("pg_attr", ["device_group", "cpu_group"])
+def test_verify_raises_when_underlying_process_group_was_sorted(monkeypatch, pg_attr):
+    """GroupCoordinator.ranks can match while an underlying ProcessGroup was
+    silently sorted; verify_pcp_topology_order must reject that mismatch."""
+    import torch.distributed as dist
+    from vllm.distributed import parallel_state
+
+    class _FakePG:
+        pass
+
+    monkeypatch.setattr(dist, "ProcessGroup", _FakePG)
+    fake_pg = _FakePG()
+    monkeypatch.setattr(dist, "get_rank", lambda: 0)
+    monkeypatch.setattr(dist, "get_process_group_ranks", lambda _pg: [0, 1, 2, 3])
+    group_kwargs = {"device_group": None, "cpu_group": None, pg_attr: fake_pg}
+    monkeypatch.setattr(
+        parallel_state,
+        "get_dcp_group",
+        lambda: SimpleNamespace(ranks=[0, 2, 1, 3], **group_kwargs),
+        raising=False,
+    )
+
+    with pytest.raises(RuntimeError, match=f"{pg_attr} ranks"):
+        order_mod.verify_pcp_topology_order({"dcp": [[0, 2, 1, 3]]})
 
 
 def test_verify_raises_when_the_members_match_but_the_order_does_not(monkeypatch):
@@ -480,7 +525,7 @@ def test_verify_raises_for_an_axis_it_cannot_read_back(monkeypatch):
     _patch_groups(monkeypatch, rank=0, pcp=[0, 1])
 
     with pytest.raises(RuntimeError, match="No group accessor"):
-        order_mod.verify_pcp_topology_order({"ep": [[0, 1]]})
+        order_mod.verify_pcp_topology_order({"pp": [[0, 1]]})
 
 
 @pytest.mark.parametrize(

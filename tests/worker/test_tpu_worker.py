@@ -253,6 +253,97 @@ def test_init_device_reconciles_tpu_visible_device_paths_per_branch(
         assert os.environ["TPU_VISIBLE_DEVICE_PATHS"] == device_paths
 
 
+def test_init_device_applies_and_verifies_dcp_topology_order(monkeypatch):
+    """init_device resolves DCP rank order after dist init and verifies MP groups."""
+    for key in _INIT_DEVICE_ENV_KEYS:
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("LOCAL_WORLD_SIZE", "2")
+
+    pc = ParallelConfig(
+        tensor_parallel_size=8,
+        decode_context_parallel_size=4,
+        numa_bind=False,
+    )
+    model_config = SimpleNamespace(use_mla=False, is_moe=True)
+    worker = TPUWorker.__new__(TPUWorker)
+    worker.vllm_config = MagicMock()
+    worker.vllm_config.model_config = model_config
+    worker.parallel_config = pc
+    worker.rank = 0
+    worker.local_rank = 0
+    worker.distributed_init_method = "tcp://127.0.0.1:29500"
+    worker.devices = [torch.device("cpu")]
+    worker.is_driver_worker = True
+    worker.model_runner_cls = MagicMock()
+
+    orders = {
+        "tp": [[0, 1, 4, 5, 2, 3, 6, 7]],
+        "dcp": [[0, 1, 4, 5], [2, 3, 6, 7]],
+        "ep": [[0, 1, 4, 5, 2, 3, 6, 7]],
+    }
+    events: list[tuple[str, Any]] = []
+
+    def _resolve_dcp(parallel_cfg, *, model_config, local_world_size, dp_size):
+        events.append(
+            ("resolve", (parallel_cfg, model_config, local_world_size, dp_size))
+        )
+        return orders
+
+    def _pcp_ctx(group_ranks, **kwargs):
+        events.append(("pcp_topology_order", group_ranks))
+        return nullcontext()
+
+    with (
+        patch(
+            "vllm.platforms.current_platform",
+            MagicMock(get_worker_distributed_backend=MagicMock(return_value="gloo")),
+        ),
+        patch(
+            "vllm_torchtpu.platforms.tpu_platform.TpuPlatform._get_tpu_topology",
+            return_value="1,1,1",
+        ),
+        patch(
+            "vllm_torchtpu.worker.tpu_worker.set_current_vllm_config",
+            side_effect=lambda _: nullcontext(),
+        ),
+        patch(
+            "vllm_torchtpu.worker.tpu_worker.init_distributed_environment",
+            side_effect=lambda *_, **__: events.append(("init_dist", None)),
+        ),
+        patch(
+            "vllm_torchtpu.worker.tpu_worker.resolve_dcp_topology_order",
+            side_effect=_resolve_dcp,
+        ),
+        patch(
+            "vllm_torchtpu.worker.tpu_worker.pcp_topology_order",
+            side_effect=_pcp_ctx,
+        ),
+        patch(
+            "vllm_torchtpu.worker.tpu_worker.ensure_model_parallel_initialized",
+            side_effect=lambda *_, **__: events.append(("ensure_mp", None)),
+        ),
+        patch(
+            "vllm_torchtpu.worker.tpu_worker.verify_pcp_topology_order",
+            side_effect=lambda g: events.append(("verify", g)),
+        ),
+        patch(
+            "vllm_torchtpu.worker.tpu_worker.get_pp_group",
+            return_value=SimpleNamespace(is_first_rank=True, is_last_rank=True),
+        ),
+        patch("vllm_torchtpu.worker.tpu_worker.TPUModelRunner"),
+        patch("vllm_torchtpu.worker.tpu_worker.vllm_utils.report_usage_stats"),
+    ):
+        worker.init_device()
+
+    assert events == [
+        ("init_dist", None),
+        ("resolve", (pc, model_config, 2, 1)),
+        ("pcp_topology_order", orders),
+        ("ensure_mp", None),
+        ("verify", orders),
+    ]
+
+
 def test_configure_tpu_process_env_sets_world_size_only_for_multiple_ranks(monkeypatch):
     monkeypatch.setenv("WORLD_SIZE", "8")
 

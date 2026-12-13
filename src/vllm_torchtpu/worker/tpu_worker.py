@@ -56,7 +56,11 @@ from vllm.v1.worker.worker_base import CompilationTimes, WorkerBase
 
 from vllm_torchtpu import envs, profiler_trace, utils
 from vllm_torchtpu.compilation import compile_options, helper_cache
-from vllm_torchtpu.distributed.pcp_rank_order import pcp_topology_order
+from vllm_torchtpu.distributed.dcp_rank_order import resolve_dcp_topology_order
+from vllm_torchtpu.distributed.pcp_rank_order import (
+    pcp_topology_order,
+    verify_pcp_topology_order,
+)
 from vllm_torchtpu.layers.adapter.attention import TPU_STR_DTYPE_TO_TORCH_DTYPE
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.runner.tpu_pooling import compute_pooling_kv_cache_cap_bytes
@@ -596,10 +600,22 @@ class TPUWorker(WorkerBase):
         # the rank -> chip binding is already a Hamiltonian cycle: libtpu opens
         # devices in ascending PCI order, and consecutive ranks land on
         # ICI-adjacent chips.
+        #
+        # For cross-host GQA DCP (pcp=1, dp=1, pp=1, dcp > local_world_size),
+        # DCP collectives use torch.distributed groups rather than a Pallas
+        # mesh, so ordering tp, dcp, and (for MoE) ep/eplb by physical
+        # global_device_id keeps every DCP group inside one contiguous physical
+        # block (e.g. a single board).
+        group_ranks_by_name = resolve_dcp_topology_order(
+            self.parallel_config,
+            model_config=self.vllm_config.model_config,
+            local_world_size=tpu_device_local_world,
+            dp_size=dp_size,
+        )
         with (
             set_current_vllm_config(self.vllm_config),
             pcp_topology_order(
-                None,
+                group_ranks_by_name,
                 preserve_dcp_order=(
                     pcp_size > 1
                     and self.parallel_config.decode_context_parallel_size > 1
@@ -612,6 +628,7 @@ class TPUWorker(WorkerBase):
                 prefill_context_model_parallel_size=pcp_size,
                 decode_context_model_parallel_size=self.parallel_config.decode_context_parallel_size,
             )
+        verify_pcp_topology_order(group_ranks_by_name)
 
         pp_group = get_pp_group()
         is_first_rank = pp_group.is_first_rank

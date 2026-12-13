@@ -297,6 +297,37 @@ class TestTpuCompilerCache:
         assert first == first_again
         assert first != hosts_swapped
 
+    def test_tpu_hash_covers_non_default_dcp_topology_order(self):
+        """Reordered TP/DCP replica groups change compiled collectives, so
+        distinct host-to-board permutations must produce distinct cache keys
+        while default order leaves the hash unchanged."""
+        from vllm_torchtpu.compilation.tpu_compiler import compute_tpu_compilation_hash
+
+        with patch(
+            "vllm_torchtpu.compilation.tpu_compiler._iter_runtime_cache_key_files",
+            return_value=[],
+        ):
+            baseline = compute_tpu_compilation_hash(self._config())
+            with patch(
+                "vllm_torchtpu.compilation.tpu_compiler.dcp_topology_order_cache_key",
+                return_value=None,
+            ):
+                default_order = compute_tpu_compilation_hash(self._config())
+            with patch(
+                "vllm_torchtpu.compilation.tpu_compiler.dcp_topology_order_cache_key",
+                return_value=((0, 2, 1, 3), ((0, 2), (1, 3)), (1, 0, 2, 3)),
+            ):
+                perm_a = compute_tpu_compilation_hash(self._config())
+            with patch(
+                "vllm_torchtpu.compilation.tpu_compiler.dcp_topology_order_cache_key",
+                return_value=((0, 2, 1, 3), ((0, 2), (1, 3)), (3, 2, 0, 1)),
+            ):
+                same_ranks_other_boards = compute_tpu_compilation_hash(self._config())
+
+        assert baseline == default_order
+        assert perm_a != baseline
+        assert perm_a != same_ranks_other_boards
+
     def test_tpu_hash_ignores_reload_and_tier2_cache_switches(self):
         """Reloading newly compiled executables or changing the Tier-2 cache
         name does not alter the serialized executable bytes or disk cache key."""

@@ -54,6 +54,7 @@ from vllm_torchtpu.compilation.graph_fingerprint import (
     _graph_fingerprint,
     graph_is_rank_dependent,
 )
+from vllm_torchtpu.distributed.dcp_rank_order import dcp_topology_order_cache_key
 from vllm_torchtpu.distributed.ep_mesh import ep_device_placement_key
 from vllm_torchtpu.gdn_pool_layout import prefill_checkpoint_enabled
 from vllm_torchtpu.logger import init_logger
@@ -618,6 +619,9 @@ def compute_tpu_compilation_hash(
             else None,
         },
     }
+    dcp_rank_order = dcp_topology_order_cache_key()
+    if dcp_rank_order is not None:
+        factors["dcp_topology_order"] = dcp_rank_order
     # Shared features a model directory turned on (model_features) can change
     # a graph without changing the config; with none on the key is unchanged.
     features = model_features.non_default()

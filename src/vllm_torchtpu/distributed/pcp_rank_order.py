@@ -299,9 +299,21 @@ def verify_pcp_topology_order(
         return
 
     import torch.distributed as dist
-    from vllm.distributed.parallel_state import get_pcp_group, get_tp_group
+    from vllm.distributed.parallel_state import (
+        get_dcp_group,
+        get_ep_group,
+        get_eplb_group,
+        get_pcp_group,
+        get_tp_group,
+    )
 
-    getters = {"pcp": get_pcp_group, "tp": get_tp_group}
+    getters = {
+        "pcp": get_pcp_group,
+        "tp": get_tp_group,
+        "dcp": get_dcp_group,
+        "ep": get_ep_group,
+        "eplb": get_eplb_group,
+    }
     my_rank = int(dist.get_rank())
 
     for axis, wanted in group_ranks_by_name.items():
@@ -323,7 +335,8 @@ def verify_pcp_topology_order(
         # Compared as a sequence, not a set: the ring is the order, and a
         # group with the right members in the wrong order is the exact
         # failure this exists to catch.
-        actual = [int(rank) for rank in getter().ranks]
+        group = getter()
+        actual = [int(rank) for rank in group.ranks]
         if actual != expected:
             raise RuntimeError(
                 f"The {axis} group built for rank {my_rank} is {actual}, but "
@@ -331,5 +344,17 @@ def verify_pcp_topology_order(
                 f"the requested order, so the ring is running on a layout "
                 f"this module did not choose."
             )
+        for pg_attr, pg in (
+            ("device_group", group.device_group),
+            ("cpu_group", group.cpu_group),
+        ):
+            if isinstance(pg, dist.ProcessGroup):
+                pg_ranks = [int(rank) for rank in dist.get_process_group_ranks(pg)]
+                if pg_ranks != expected:
+                    raise RuntimeError(
+                        f"The {axis} {pg_attr} ranks for rank {my_rank} are "
+                        f"{pg_ranks}, disagreeing with requested order {expected}. "
+                        "ProcessGroup creation sorted or rewrote the rank order."
+                    )
 
         logger.info("Topology layout | %s: verified %s", axis, actual)
