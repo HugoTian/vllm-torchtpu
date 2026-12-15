@@ -13,5 +13,25 @@
 # limitations under the License.
 """Qwen3-VL family (Qwen3-VL, Qwen3-VL-MoE and Cosmos3's reasoner).
 
-Its TPU patches are in `patch.py`; vLLM registers the models.
+Its TPU patches are in `patch.py`; vLLM registers the models. `register()`
+adds the config hook of `config.py` and the runner hooks of `hooks.py`.
 """
+
+
+def register() -> None:
+    from vllm.model_executor.models.config import MODELS_CONFIG_MAP
+
+    from vllm_torchtpu import additional_config_flags
+    from vllm_torchtpu.models.qwen3_vl.config import TPUQwen3VLConfig
+    from vllm_torchtpu.runner.model_adapters import register_model_adapter
+
+    architectures = additional_config_flags.SEQUENCE_PARALLEL_PREFILL_ARCHITECTURES
+    for architecture in architectures:
+        MODELS_CONFIG_MAP[architecture] = TPUQwen3VLConfig
+    register_model_adapter(architectures, _hooks)
+
+
+def _hooks(runner):
+    from vllm_torchtpu.models.qwen3_vl import hooks
+
+    return hooks.make(runner)
