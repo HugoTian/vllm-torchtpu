@@ -18,7 +18,6 @@ from vllm.model_executor.models.config import (
 )
 
 from vllm_torchtpu import rope_in_graph_flag
-from vllm_torchtpu.gqa_head_padding import update_gqa_head_padding_config
 from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
@@ -38,17 +37,6 @@ _OLMO35_MODEL = "vllm_torchtpu.models.olmo35.model:Olmo35ForCausalLM"
 
 class _TPUKimiK3Config(VerifyAndUpdateConfig):
     """Keep K3 MXFP4 checkpoints on TPU's packed-weight loader."""
-
-
-class _TPUQwen2Config(VerifyAndUpdateConfig):
-    """Pad Qwen2 GQA query heads per KV group when heads % tp_size != 0."""
-
-    @staticmethod
-    def verify_and_update_config(vllm_config) -> None:
-        update_gqa_head_padding_config(
-            vllm_config.model_config,
-            vllm_config.parallel_config,
-        )
 
 
 class _TPUGemma4Config(Gemma4Config):
@@ -149,7 +137,6 @@ def register_models() -> None:
     for architecture in QWEN4_MOE_ARCHITECTURES:
         ModelRegistry.register_model(architecture, _QWEN4_EXP_MODEL)
         MODELS_CONFIG_MAP[architecture] = TPUQwen4ExpConfig
-    MODELS_CONFIG_MAP["Qwen2ForCausalLM"] = _TPUQwen2Config
     MODELS_CONFIG_MAP["Gemma4ForConditionalGeneration"] = _TPUGemma4Config
     MODELS_CONFIG_MAP["DeepseekV4ForCausalLM"] = _TPUDeepseekV4Config
     MODELS_CONFIG_MAP["Olmo35ForCausalLM"] = TPUOlmo35Config
