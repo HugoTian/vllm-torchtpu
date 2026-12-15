@@ -366,7 +366,7 @@ steps:
         <<: *perf_step
         concurrency_group: "tpu/v7x-2x2x4"
         concurrency: 1
-        if: *nightly_v7x_only
+        if: *heavy_v7x_only
         plugins:
           - *kube_plugin
         commands:
