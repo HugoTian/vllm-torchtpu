@@ -245,7 +245,6 @@ class PrefillCheckpointUnits:
     cache_hit_alignment_tokens: int
     mamba_block_size: int
     alignment: int
-    drop_eagle_block: bool
     num_hash_lookahead_tokens: int = 0
 
     def fill_offsets(
@@ -271,7 +270,6 @@ class PrefillCheckpointUnits:
                 hash_block_size=self.hash_block_size,
                 mamba_block_size=self.mamba_block_size,
                 checkpoint_alignment=self.alignment,
-                drop_eagle_block=self.drop_eagle_block,
                 cache_hit_alignment_tokens=self.cache_hit_alignment_tokens,
                 num_hash_lookahead_tokens=self.num_hash_lookahead_tokens,
             )
