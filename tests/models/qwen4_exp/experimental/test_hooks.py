@@ -152,3 +152,55 @@ def test_setup_runs_first_in_the_runner_init():
 
 class _Stop(Exception):
     pass
+
+
+@pytest.mark.parametrize(
+    "arch", ["Qwen4ExpForCausalLM", "Qwen4ExpForConditionalGeneration"]
+)
+def test_plugin_load_wires_the_runner_setup_to_the_folder_proposer(arch):
+    """Plugin load (the real `register_model_directories()` over the listed
+    `MODEL_DIRECTORIES`, unpatched) installs the tier's config hook and runner
+    setup; the runner's setup call (`run_model_setup`, the start of
+    `TPUModelRunner.__init__`) registers this directory's proposer for the MTP
+    draft only for a config with a model plan."""
+    from vllm.model_executor.models import ModelRegistry
+    from vllm.model_executor.models.config import MODELS_CONFIG_MAP
+
+    from vllm_torchtpu.compilation import tpu_compiler
+    from vllm_torchtpu.models import register_model_directories
+    from vllm_torchtpu.models.qwen4_exp import experimental
+    from vllm_torchtpu.runner import model_adapters
+    from vllm_torchtpu.spec_decode import proposer_registry
+
+    def config(additional):
+        return SimpleNamespace(
+            model_config=SimpleNamespace(architecture=arch),
+            additional_config=additional,
+        )
+
+    with (
+        mock.patch.dict(ModelRegistry.models),
+        mock.patch.dict(MODELS_CONFIG_MAP),
+        mock.patch.dict(model_adapters._FACTORIES),
+        mock.patch.dict(model_adapters._SETUPS),
+        mock.patch.dict(proposer_registry._FACTORIES, clear=True),
+        mock.patch.dict(tpu_compiler._MODEL_CACHE_KEY_PATHS, clear=True),
+        mock.patch.dict(tpu_compiler._MODEL_ENV_FACTORS, clear=True),
+        mock.patch.object(tpu_compiler, "_COMPILE_HASH_COMPUTED", False),
+        mock.patch(
+            "vllm_torchtpu.models.qwen4_exp.experimental.runner.metadata."
+            "_install_block_table_version"
+        ),
+        mock.patch.object(hooks.plan, "bind") as bind,
+    ):
+        register_model_directories()
+        assert MODELS_CONFIG_MAP[arch].__name__ == "TPUQwen4ExpConfigHook"
+        assert model_adapters._SETUPS[arch] is experimental._setup_runner
+        model_adapters.run_model_setup(config({}))
+        without_plan = dict(proposer_registry._FACTORIES)
+        with_plan = config({"model_plan": {"profile": "agentx-c32"}})
+        model_adapters.run_model_setup(with_plan)
+        bind.assert_called_once_with(with_plan)
+        factories = dict(proposer_registry._FACTORIES)
+    assert without_plan == {}
+    assert factories == {"Qwen4ExpMTP": hooks.make_draft_proposer}
