@@ -19,7 +19,8 @@ architectures and the MTP draft by path, and the runner hooks
 (`make_adapter`, `setup_runner`) through functions that import this package
 on first use (the model directory contract). `setup_runner` calls
 `register_runtime()` before the stock runner builds anything, in every
-process that serves the model.
+process that serves the model; it registers the adapter's runtime pieces and
+`make_draft_proposer` for the MTP draft.
 """
 
 from . import plan
@@ -36,6 +37,27 @@ def make_adapter(runner):
     from .inputs import Qwen4ExpAdapter
 
     return Qwen4ExpAdapter(runner)
+
+
+# The draft architecture `register()` names (`mtp.Qwen4ExpMTP`).
+MTP_DRAFT_ARCHITECTURES = ("Qwen4ExpMTP",)
+
+
+def make_draft_proposer(runner, vllm_config):
+    """The MTP draft's proposer: this directory's EAGLE/MTP proposer
+    (`spec_decode.eagle3.Eagle3Proposer`, a subclass of the shared one), the
+    one that hands the tier's draft the target's hc_count * H wide hidden
+    state and runs the fused async draft seed.
+
+    The runner calls it through the draft proposer registry
+    (`spec_decode.proposer_registry.build_draft_proposer`) for the
+    architectures `register_runtime` registers. Only a config with a model
+    plan reaches it: `register_runtime` runs for those alone, and core
+    qwen4_exp rejects speculative decoding."""
+    # Deferred: the proposer imports the shared spec decode stack.
+    from .spec_decode.eagle3 import Eagle3Proposer
+
+    return Eagle3Proposer(runner, vllm_config)
 
 
 def setup_runner(vllm_config) -> None:
@@ -64,11 +86,11 @@ def register_runtime() -> None:
 
     _install_block_table_version()
 
-    # No draft proposer is registered here: registering this directory's
-    # copy needs the draft proposer hook (#3380), and #3218 adds that
-    # registration on top of it. Until then the config hook rejects
-    # speculative decoding for a model plan (the shared Eagle3Proposer does
-    # not feed the tier's MTP draft its hc_count * H wide hidden state).
+    # The MTP draft runs on this directory's proposer; the runner selects it
+    # after this setup returns. Registering the same factory again is a no-op.
+    from vllm_torchtpu.spec_decode.proposer_registry import register_draft_proposer
+
+    register_draft_proposer(MTP_DRAFT_ARCHITECTURES, make_draft_proposer)
 
     # kernels/ and ops/ are hashed by the shared rule; the pooled cache layout
     # changes graph argument extents, and the model plan (every feature,

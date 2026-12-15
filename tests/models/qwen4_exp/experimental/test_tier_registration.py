@@ -148,20 +148,19 @@ def test_with_a_model_plan_the_tier_serves(arch):
 
 @pytest.mark.usefixtures("_registries")
 @pytest.mark.parametrize("arch", _ARCHS)
-def test_with_a_model_plan_speculative_decoding_is_rejected(arch):
-    """No draft proposer feeds the tier's MTP draft its hc_count * H wide
-    hidden state until the draft proposer hook (#3380, #3218), so a config
-    with a model plan and a speculative config fails at the config hook,
-    before the tier's model is registered."""
-    from vllm_torchtpu.models.qwen4_exp.model import Qwen4ExpForCausalLM
+def test_with_a_model_plan_speculative_decoding_runs_the_tiers_config_hook(arch):
+    """A config with a model plan and a speculative config goes through the
+    tier's config hook (which validates the MTP config) and serves the tier's
+    model; the runner setup registers the draft proposer that feeds its MTP
+    draft (`test_hooks.py`)."""
+    from vllm_torchtpu.models.qwen4_exp.experimental.model import (
+        Qwen4ExpForCausalLM,
+    )
 
     cfg = _config(arch, _WITH_PLAN, SimpleNamespace(method="mtp"))
-    with (
-        mock.patch(f"{_EXP}.config.TPUQwen4ExpConfig.verify_and_update_config") as exp,
-        pytest.raises(NotImplementedError, match="speculative decoding"),
-    ):
+    with mock.patch(f"{_EXP}.config.TPUQwen4ExpConfig.verify_and_update_config") as exp:
         MODELS_CONFIG_MAP[arch].verify_and_update_config(cfg)
-    exp.assert_not_called()
+    exp.assert_called_once_with(cfg)
     assert ModelRegistry.models[arch].load_model_cls() is Qwen4ExpForCausalLM
 
 
