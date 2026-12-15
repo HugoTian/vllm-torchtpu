@@ -439,12 +439,16 @@ def sharded_ragged_paged_attention(
     use_causal_mask: bool = True,
     kv_layout: batched_rpa_configs.KVLayout | None = None,
     chunk_prefill_size: int | None = None,
+    kv_update_only: bool = False,
 ):
     """Shards along KV heads.
 
     `chunk_prefill_size` enables RPA v3's fixed-length PREFILL stage for the
     requests in [distribution[0], distribution[1]); each must hold exactly that
     many query tokens. RPA v3 skips those requests when it is None.
+
+    `kv_update_only` writes the new K/V into the cache and skips the attention;
+    the returned output is unspecified. Only RPA v3 has this mode.
     """
 
     qkv_spec = P(None, "model", None)
@@ -486,6 +490,12 @@ def sharded_ragged_paged_attention(
     if attention_sink is not None and not use_hd64:
         raise NotImplementedError(
             "Attention sink support is only available when head_dim==64"
+        )
+    if kv_update_only and (use_hd64 or rpa_func is not ragged_paged_attention):
+        # TODO: add kv_update_only to the hd64 and batched RPA kernels.
+        raise NotImplementedError(
+            "kv_update_only is only implemented in the RPA v3 kernel with "
+            "head_dim != 64; run a normal attention call to write the K/V."
         )
 
     if use_hd64 or rpa_func is ragged_paged_attention:
@@ -533,6 +543,8 @@ def sharded_ragged_paged_attention(
             block_kwargs["p_block_sizes"] = _capped(rpa_default.RpaCase.PREFILL)
     if chunk_prefill_size is not None:
         block_kwargs["chunk_prefill_size"] = chunk_prefill_size
+    if kv_update_only:
+        block_kwargs["kv_update_only"] = True
 
     def _ragged_paged_attention(*args):
         return func(
@@ -715,6 +727,7 @@ def attention(
     use_causal_mask: bool = True,
     kv_layout: batched_rpa_configs.KVLayout | None = None,
     chunk_prefill_size: int | None = None,
+    kv_update_only: bool = False,
 ) -> tuple[jax.Array, jax.Array]:
     # T: seq_len
     # N: num_heads
@@ -761,6 +774,7 @@ def attention(
         kv_block_cap=kv_block_cap,
         use_causal_mask=use_causal_mask,
         chunk_prefill_size=chunk_prefill_size,
+        kv_update_only=kv_update_only,
     )
 
     return kv_cache, output
