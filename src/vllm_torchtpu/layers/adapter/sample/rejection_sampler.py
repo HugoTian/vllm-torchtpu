@@ -13,7 +13,7 @@
 # limitations under the License.
 """Torch-based rejection sampler for speculative decoding on TPU."""
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 import torch
 
@@ -40,6 +40,23 @@ def unconditional_to_conditional_rates(rates: list[float]) -> list[float]:
 PLACEHOLDER_TOKEN_ID = -1
 # Keep temperature scaling defined for greedy rows in mixed batches.
 TEMPERATURE_EPS = 1e-9
+
+
+class SparseDraftProbs(NamedTuple):
+    """Sparse draft distribution `q` as `k` `(token_id, mass)` pairs.
+
+    - `token_ids` has `int32`/`int64` shape `[rows, k]` and `probs` has
+      `float32` shape `[rows, k]`.
+    - `q` is the distribution the draft was actually sampled from, after
+      temperature; it is zero off `token_ids`.
+    - Ids outside `[0, vocab)` carry no mass. This is how padding rows and
+      padding slots are written.
+    - Duplicate ids add up (duplicates subtract in turn, so they match a summed
+      dense `q` up to rounding).
+    """
+
+    token_ids: torch.Tensor
+    probs: torch.Tensor
 
 
 class RejectionSampler:
@@ -82,7 +99,7 @@ class RejectionSampler:
         topk_candidates: int = 0,
         target_argmax: torch.Tensor | None = None,
         apply_topk_topp: bool = True,
-        draft_probs: torch.Tensor | None = None,
+        draft_probs: torch.Tensor | SparseDraftProbs | None = None,
     ) -> torch.Tensor:
         return self.forward(
             draft_token_ids=draft_token_ids,
@@ -122,7 +139,7 @@ class RejectionSampler:
         topk_candidates: int = 0,
         target_argmax: torch.Tensor | None = None,
         apply_topk_topp: bool = True,
-        draft_probs: torch.Tensor | None = None,
+        draft_probs: torch.Tensor | SparseDraftProbs | None = None,
     ) -> torch.Tensor:
         """Performs rejection sampling for speculative decoding.
 
@@ -152,10 +169,12 @@ class RejectionSampler:
             path. The caller passes False only when no request sets top-k or
             top-p, where the two 32-step bisections over the vocabulary are
             the identity (7.5 ms per 512 rows on Flash). A separate graph.
-          draft_probs: float32 distribution each draft token was sampled
-            from (probabilistic drafting), shaped like target_logits. None
-            treats the draft as one-hot (greedy drafting). Used by the
-            non-greedy path; the greedy and synthetic decisions ignore it.
+          draft_probs: Draft distribution q each draft token was sampled from
+            (probabilistic drafting), either a dense float32 tensor shaped like
+            target_logits or a `SparseDraftProbs` `(token_ids, probs)` pair
+            shaped `[rows, k]`. None treats the draft as one-hot (greedy
+            drafting). Used by the non-greedy path; the greedy and synthetic
+            decisions ignore it.
 
         Returns:
           A tensor of shape [batch_size, max_draft_tokens + 1] containing the
@@ -181,7 +200,31 @@ class RejectionSampler:
             # Checked eagerly: a mismatched q otherwise fails inside the
             # compiled graph with an opaque tracing error, or, e.g. [rows, 1],
             # broadcasts in p - q and returns wrong tokens.
-            if draft_probs is not None and draft_probs.shape != target_logits.shape:
+            if isinstance(draft_probs, SparseDraftProbs):
+                cand_ids, cand_probs = draft_probs
+                if (
+                    cand_ids.dim() != 2
+                    or cand_probs.dim() != 2
+                    or cand_ids.shape != cand_probs.shape
+                    or cand_ids.shape[0] != target_logits.shape[0]
+                ):
+                    raise ValueError(
+                        "Sparse draft_probs fields token_ids "
+                        f"{tuple(cand_ids.shape)} and probs "
+                        f"{tuple(cand_probs.shape)} must both be 2-D [rows, k] "
+                        f"with rows matching target_logits "
+                        f"({target_logits.shape[0]})."
+                    )
+                if (
+                    cand_ids.dtype not in (torch.int32, torch.int64)
+                    or cand_probs.dtype != torch.float32
+                ):
+                    raise ValueError(
+                        "Sparse draft_probs requires int32/int64 token_ids and "
+                        f"float32 probs, got {cand_ids.dtype} and "
+                        f"{cand_probs.dtype}."
+                    )
+            elif draft_probs is not None and draft_probs.shape != target_logits.shape:
                 raise ValueError(
                     f"draft_probs shape {tuple(draft_probs.shape)} does not "
                     f"match target_logits shape {tuple(target_logits.shape)}."
@@ -190,7 +233,7 @@ class RejectionSampler:
                 # As upstream, the synthetic schedule decides acceptance; q
                 # only shapes the recovery distribution.
                 logger.warning_once(
-                    "Synthetic rejection sampling ignores draft_probs for the "
+                    "Synthetic rejection sampling ignores draft q for the "
                     "accept decision."
                 )
             return _random_rejection_sample_with_segment(
@@ -216,7 +259,7 @@ class RejectionSampler:
             # As upstream, greedy verification is an argmax match; q plays no
             # part, and computing it for an all-greedy batch is wasted work.
             logger.warning_once(
-                "draft_probs passed to the greedy rejection path is ignored."
+                "draft q passed to the greedy rejection path is ignored."
             )
         if self.synthetic_mode and accept_u is None:
             raise ValueError("Synthetic rejection sampling requires accept_u.")
@@ -474,6 +517,41 @@ def _greedy_rejection_sample(
     return selected_tokens[:batch_size]
 
 
+def _draft_token_probs(
+    draft_probs: torch.Tensor | SparseDraftProbs,
+    token_ids: torch.Tensor,
+) -> torch.Tensor:
+    """Return q(x) for dense or sparse `draft_probs` at in-vocab `token_ids`."""
+    if isinstance(draft_probs, SparseDraftProbs):
+        cand_ids = draft_probs.token_ids.to(torch.int64)
+        cand_probs = draft_probs.probs.to(torch.float32)
+        return torch.where(
+            cand_ids == token_ids.unsqueeze(-1),
+            cand_probs,
+            torch.zeros((), dtype=cand_probs.dtype, device=cand_probs.device),
+        ).sum(dim=-1)
+    return draft_probs.gather(-1, token_ids.unsqueeze(-1)).squeeze(-1)
+
+
+def _subtract_draft_probs(
+    dist: torch.Tensor,
+    draft_probs: torch.Tensor | SparseDraftProbs,
+) -> torch.Tensor:
+    """Return ``clamp(dist - q, min=0)`` for dense or sparse ``draft_probs``."""
+    if isinstance(draft_probs, SparseDraftProbs):
+        vocab_size = dist.shape[-1]
+        cand_ids = draft_probs.token_ids.to(torch.int64)
+        in_vocab = (cand_ids >= 0) & (cand_ids < vocab_size)
+        cand_ids = torch.where(in_vocab, cand_ids, torch.zeros_like(cand_ids))
+        cand_probs = torch.where(
+            in_vocab,
+            draft_probs.probs.to(dist.dtype),
+            torch.zeros((), dtype=dist.dtype, device=dist.device),
+        )
+        return torch.clamp(dist.scatter_add(-1, cand_ids, -cand_probs), min=0.0)
+    return torch.clamp(dist - draft_probs.to(dist.dtype), min=0.0)
+
+
 @helper_compile("random_rejection_sample_with_segment")
 def _random_rejection_sample_with_segment(
     draft_token_ids: torch.Tensor,
@@ -492,15 +570,16 @@ def _random_rejection_sample_with_segment(
     synthetic_mode: bool,
     topk_candidates: int = 0,
     apply_topk_topp: bool = True,
-    draft_probs: torch.Tensor | None = None,
+    draft_probs: torch.Tensor | SparseDraftProbs | None = None,
 ) -> torch.Tensor:
     """Vectorized non-greedy speculative decoding validation in Torch.
 
     With `draft_probs` (the distribution q each draft token x was sampled
-    from) this is standard speculative sampling: accept iff u < p(x) / q(x),
-    recover from the residual max(0, p - q). Without it the draft is treated
-    as one-hot at x: accept iff u < p(x), recover from p with x removed.
-    Both are exact for the target distribution p.
+    from, dense `[rows, vocab]` or `SparseDraftProbs`) this is standard
+    speculative sampling: accept iff u < p(x) / q(x), recover from the
+    residual max(0, p - q). Without it the draft is treated as one-hot at x:
+    accept iff u < p(x), recover from p with x removed. Both are exact for the
+    target distribution p.
     """
     total_tokens = draft_token_ids.shape[0]
     batch_size = num_draft_tokens.shape[0]
@@ -535,9 +614,7 @@ def _random_rejection_sample_with_segment(
         -1, safe_draft_token_ids.unsqueeze(-1)
     ).squeeze(-1)
     if draft_probs is not None:
-        draft_token_probs = draft_probs.gather(
-            -1, safe_draft_token_ids.unsqueeze(-1)
-        ).squeeze(-1)
+        draft_token_probs = _draft_token_probs(draft_probs, safe_draft_token_ids)
         random_accept = (draft_token_probs > 0) & (
             accept_u * draft_token_probs < target_token_probs
         )
@@ -564,7 +641,7 @@ def _random_rejection_sample_with_segment(
     if draft_probs is not None:
         recovered_dist = torch.where(
             valid_draft_token_ids.unsqueeze(-1),
-            torch.clamp(target_probs - draft_probs.to(target_probs.dtype), min=0.0),
+            _subtract_draft_probs(target_probs, draft_probs),
             target_probs,
         )
     else:

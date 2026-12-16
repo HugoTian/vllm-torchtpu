@@ -25,6 +25,7 @@ import torch._dynamo
 from vllm_torchtpu.layers.adapter.sample.rejection_sampler import (
     PLACEHOLDER_TOKEN_ID,
     RejectionSampler,
+    SparseDraftProbs,
 )
 from vllm_torchtpu.layers.adapter.sample.top_k_top_p import (
     MASKED_LOGIT_VALUE,
@@ -261,7 +262,7 @@ def _target_logits_from_tokens(target_tokens: list[int], device):
     return logits
 
 
-def _segment_info(num_draft_per_seq: list[int], device):
+def _segment_info(num_draft_per_seq: list[int], device, num_padding: int = 0):
     """Build segment_ids / group_indices the way the runner does, but with
     numpy."""
     counts = np.asarray(num_draft_per_seq, dtype=np.int64)
@@ -269,6 +270,9 @@ def _segment_info(num_draft_per_seq: list[int], device):
     starts = np.zeros(len(counts), dtype=np.int64)
     starts[1:] = np.cumsum(counts)[:-1]
     grp = np.arange(seg.shape[0], dtype=np.int64) - np.repeat(starts, counts)
+    if num_padding > 0:
+        seg = np.concatenate([seg, np.full(num_padding, len(counts), dtype=np.int64)])
+        grp = np.concatenate([grp, np.zeros(num_padding, dtype=np.int64)])
     return (
         torch.tensor(seg, dtype=torch.int64, device=device),
         torch.tensor(grp, dtype=torch.int64, device=device),
@@ -1033,7 +1037,40 @@ def test_random_rejection_sample_with_candidate_blocks_matches_full_vocab(device
     torch.testing.assert_close(result, expected)
 
 
-def test_rejection_sampler_random_draft_probs_ratio_and_residual(device):
+def _as_q(dense: torch.Tensor, form: str) -> torch.Tensor | SparseDraftProbs:
+    """Convert dense `[rows, vocab]` draft probs to `dense`, `sparse`, or
+    `sparse_dup` (splitting each row's non-zeros into duplicate halves)."""
+    if form == "dense":
+        return dense
+    assert form in ("sparse", "sparse_dup"), form
+    rows, vocab = dense.shape
+    dense_cpu = dense.detach().cpu()
+    nz = [torch.nonzero(dense_cpu[r] != 0, as_tuple=True)[0] for r in range(rows)]
+    dup = form == "sparse_dup"
+    max_nnz = max((int(idx.numel()) for idx in nz), default=0)
+    k = (2 * max_nnz if dup else max_nnz) + 1
+    token_ids = torch.full((rows, k), -1, dtype=torch.int32)
+    probs = torch.zeros((rows, k), dtype=torch.float32)
+    for r, idx in enumerate(nz):
+        if idx.numel() == 0:
+            continue
+        ids_r = idx.to(torch.int32)
+        probs_r = dense_cpu[r, idx].to(torch.float32)
+        if dup:
+            ids_r = ids_r.repeat_interleave(2)
+            probs_r = probs_r.repeat_interleave(2) * 0.5
+        token_ids[r, : ids_r.numel()] = ids_r
+        probs[r, : probs_r.numel()] = probs_r
+    if rows > 1:
+        token_ids[-1, -1] = vocab
+    return SparseDraftProbs(token_ids.to(dense.device), probs.to(dense.device))
+
+
+_Q_FORMS = ("dense", "sparse", "sparse_dup")
+
+
+@pytest.mark.parametrize("form", _Q_FORMS)
+def test_rejection_sampler_random_draft_probs_ratio_and_residual(device, form):
     """Probabilistic drafting: accept iff u < p(x) / q(x); recover from
     max(0, p - q) rather than from p with x removed."""
     sampler = RejectionSampler()
@@ -1080,7 +1117,7 @@ def test_rejection_sampler_random_draft_probs_ratio_and_residual(device):
         accept_u=accept_u,
         recover_u=recover_u,
         do_sampling=True,
-        draft_probs=draft_probs,
+        draft_probs=_as_q(draft_probs, form),
     )
     expected = torch.tensor([[1, 3, -1, -1]], dtype=torch.int32, device=device)
     assert torch.equal(output, expected)
@@ -1107,7 +1144,8 @@ def test_rejection_sampler_random_draft_probs_ratio_and_residual(device):
     assert torch.equal(output, expected)
 
 
-def test_rejection_sampler_random_draft_probs_residual_subtracts_q(device):
+@pytest.mark.parametrize("form", _Q_FORMS)
+def test_rejection_sampler_random_draft_probs_residual_subtracts_q(device, form):
     """A residual where the one-hot and the p - q recoveries differ."""
     sampler = RejectionSampler()
     draft_token_ids = torch.tensor([0], dtype=torch.int32, device=device)
@@ -1132,13 +1170,14 @@ def test_rejection_sampler_random_draft_probs_residual_subtracts_q(device):
         recover_u=torch.full_like(target_logits, 0.5),
         do_sampling=True,
     )
-    with_q = sampler(**common, draft_probs=draft_probs)
+    with_q = sampler(**common, draft_probs=_as_q(draft_probs, form))
     assert with_q.tolist() == [[2, -1]]
     one_hot = sampler(**common)
     assert one_hot.tolist() == [[1, -1]]
 
 
-def test_rejection_sampler_random_draft_probs_zero_q_rejects(device):
+@pytest.mark.parametrize("form", _Q_FORMS)
+def test_rejection_sampler_random_draft_probs_zero_q_rejects(device, form):
     """q(x) == 0 rejects instead of dividing by zero, as upstream."""
     sampler = RejectionSampler()
     target_logits = torch.zeros((1, 3), device=device)  # p uniform
@@ -1159,19 +1198,41 @@ def test_rejection_sampler_random_draft_probs_zero_q_rejects(device):
         accept_u=torch.tensor([0.0], dtype=torch.float32, device=device),
         recover_u=recover_u,
         do_sampling=True,
-        draft_probs=draft_probs,
+        draft_probs=_as_q(draft_probs, form),
     )
     assert output.tolist() == [[2, -1]]
 
 
-@pytest.mark.parametrize("q_shape", [(1, 3), (1, 2, 3), (2, 1)])
-def test_rejection_sampler_random_draft_probs_shape_mismatch_raises(device, q_shape):
-    """q not shaped like target_logits raises eagerly. Unpadded rows and
-    [batch, k, vocab] would otherwise fail inside the compiled graph with an
-    opaque error; [rows, 1] would broadcast and return wrong tokens."""
+@pytest.mark.parametrize(
+    "q_spec,match",
+    [
+        pytest.param((1, 3), "does not match target_logits", id="dense-rows"),
+        pytest.param((1, 2, 3), "does not match target_logits", id="dense-3d"),
+        pytest.param((2, 1), "does not match target_logits", id="dense-vocab-1"),
+        pytest.param(((2,), (2,)), r"\[rows, k\]", id="sparse-1d"),
+        pytest.param(((1, 2, 4), (1, 2, 4)), r"\[rows, k\]", id="sparse-3d"),
+        pytest.param(((2, 4), (2,)), r"\[rows, k\]", id="sparse-probs-1d"),
+        pytest.param(((2, 4), (2, 3)), r"\[rows, k\]", id="sparse-k-mismatch"),
+        pytest.param(((1, 4), (1, 4)), r"\[rows, k\]", id="sparse-rows-mismatch"),
+    ],
+)
+def test_rejection_sampler_random_draft_probs_shape_mismatch_raises(
+    device, q_spec, match
+):
+    """q not shaped like target_logits (or sparse [rows, k]) raises eagerly.
+    Unpadded rows and [batch, k, vocab] would otherwise fail inside the compiled
+    graph with an opaque error; [rows, 1] would broadcast and return wrong tokens."""
     sampler = RejectionSampler()
     target_logits = torch.zeros((2, 3), device=device)
-    with pytest.raises(ValueError, match="does not match target_logits"):
+    if isinstance(q_spec[0], tuple):
+        ids_shape, probs_shape = q_spec
+        draft_probs: torch.Tensor | SparseDraftProbs = SparseDraftProbs(
+            torch.zeros(ids_shape, dtype=torch.int32, device=device),
+            torch.full(probs_shape, 0.25, dtype=torch.float32, device=device),
+        )
+    else:
+        draft_probs = torch.full(q_spec, 1 / 3, device=device)
+    with pytest.raises(ValueError, match=match):
         sampler(
             draft_token_ids=torch.tensor([0, 1], dtype=torch.int32, device=device),
             num_draft_tokens=torch.tensor([2], dtype=torch.int32, device=device),
@@ -1186,11 +1247,78 @@ def test_rejection_sampler_random_draft_probs_shape_mismatch_raises(device, q_sh
             accept_u=torch.full((2,), 0.5, dtype=torch.float32, device=device),
             recover_u=torch.full_like(target_logits, 0.5),
             do_sampling=True,
-            draft_probs=torch.full(q_shape, 1 / 3, device=device),
+            draft_probs=draft_probs,
         )
 
 
-def test_rejection_sampler_greedy_path_ignores_draft_probs(device):
+@pytest.mark.parametrize(
+    "ids_dtype,probs_dtype",
+    [
+        (torch.float32, torch.float32),
+        (torch.bool, torch.float32),
+        (torch.int32, torch.int32),
+        (torch.int32, torch.bfloat16),
+    ],
+)
+def test_rejection_sampler_sparse_draft_probs_dtype_mismatch_raises(
+    device, ids_dtype, probs_dtype
+):
+    """Swapped or wrong-dtype SparseDraftProbs raises eagerly."""
+    target_logits = torch.zeros((2, 3), device=device)
+    with pytest.raises(ValueError, match="int32/int64 token_ids"):
+        RejectionSampler()(
+            draft_token_ids=torch.tensor([0, 1], dtype=torch.int32, device=device),
+            num_draft_tokens=torch.tensor([2], dtype=torch.int32, device=device),
+            target_logits=target_logits,
+            bonus_token_ids=torch.tensor([9], dtype=torch.int32, device=device),
+            segment_ids=torch.tensor([0, 0], dtype=torch.int64, device=device),
+            group_indices=torch.tensor([0, 1], dtype=torch.int64, device=device),
+            max_draft_tokens=2,
+            temperatures=torch.ones((2, 1), dtype=torch.float32, device=device),
+            top_k=torch.zeros((2, 1), dtype=torch.int32, device=device),
+            top_p=torch.ones((2, 1), dtype=torch.float32, device=device),
+            accept_u=torch.full((2,), 0.5, dtype=torch.float32, device=device),
+            recover_u=torch.full_like(target_logits, 0.5),
+            do_sampling=True,
+            draft_probs=SparseDraftProbs(
+                torch.zeros((2, 4), dtype=ids_dtype, device=device),
+                torch.ones((2, 4), dtype=probs_dtype, device=device),
+            ),
+        )
+
+
+@pytest.mark.parametrize("form", _Q_FORMS)
+def test_rejection_sampler_synthetic_random_uses_draft_probs_for_recovery(device, form):
+    """Synthetic mode warns once and still subtracts q for recovery."""
+    sampler = _synthetic_sampler([0.0], device)
+    target_logits = torch.log(torch.tensor([[0.1, 0.6, 0.3]], device=device))
+    draft_probs = torch.tensor([[0.3, 0.6, 0.1]], dtype=torch.float32, device=device)
+    common = dict(
+        draft_token_ids=torch.tensor([0], dtype=torch.int32, device=device),
+        num_draft_tokens=torch.tensor([1], dtype=torch.int32, device=device),
+        target_logits=target_logits,
+        bonus_token_ids=torch.tensor([9], dtype=torch.int32, device=device),
+        segment_ids=torch.tensor([0], dtype=torch.int64, device=device),
+        group_indices=torch.tensor([0], dtype=torch.int64, device=device),
+        max_draft_tokens=1,
+        temperatures=torch.ones((1, 1), dtype=torch.float32, device=device),
+        top_k=torch.zeros((1, 1), dtype=torch.int32, device=device),
+        top_p=torch.ones((1, 1), dtype=torch.float32, device=device),
+        accept_u=torch.tensor([0.0], dtype=torch.float32, device=device),
+        recover_u=torch.full_like(target_logits, 0.5),
+        do_sampling=True,
+    )
+    with mock.patch(
+        "vllm_torchtpu.layers.adapter.sample.rejection_sampler.logger"
+    ) as log:
+        output = sampler(**common, draft_probs=_as_q(draft_probs, form))
+    assert output.tolist() == [[2, -1]]
+    log.warning_once.assert_called_once()
+    assert "ignores" in log.warning_once.call_args.args[0]
+
+
+@pytest.mark.parametrize("form", _Q_FORMS)
+def test_rejection_sampler_greedy_path_ignores_draft_probs(device, form):
     """As upstream: the greedy path verifies by argmax match, so draft_probs
     does not change its decision; the caller is warned once."""
     sampler = RejectionSampler()
@@ -1207,7 +1335,89 @@ def test_rejection_sampler_greedy_path_ignores_draft_probs(device):
     with mock.patch(
         "vllm_torchtpu.layers.adapter.sample.rejection_sampler.logger"
     ) as log:
-        output = sampler(**kwargs, draft_probs=torch.ones((2, 3), device=device) / 3)
+        output = sampler(
+            **kwargs,
+            draft_probs=_as_q(torch.ones((2, 3), device=device) / 3, form),
+        )
     assert torch.equal(output, expected)
     log.warning_once.assert_called_once()
     assert "ignored" in log.warning_once.call_args.args[0]
+
+
+@pytest.mark.parametrize("apply_topk_topp", [True, False])
+def test_rejection_sampler_sparse_draft_probs_matches_dense(device, apply_topk_topp):
+    """Sparse and dense q match across segments, padding rows, mixed greedy/
+    sampled rows, duplicate ids, placeholder drafts, and non-zero OOB slots."""
+    vocab, k, num_drafts, num_padding = 16, 6, [3, 1, 0, 2], 2
+    batch, real = len(num_drafts), sum(num_drafts)
+    rows = real + num_padding
+    gen = torch.Generator().manual_seed(0)
+    sampler = RejectionSampler()
+    segment_ids, group_indices = _segment_info(num_drafts, device, num_padding)
+    num_draft_tokens = torch.tensor(num_drafts, dtype=torch.int32, device=device)
+    bonus_token_ids = torch.arange(100, 100 + batch, dtype=torch.int32, device=device)
+
+    ids_dtype = torch.int32 if apply_topk_topp else torch.int64
+    differs_from_one_hot = False
+    for _ in range(16):
+        cand_ids = torch.stack(
+            [torch.randperm(vocab, generator=gen)[:k] for _ in range(rows)]
+        )
+        cand_probs = torch.softmax(torch.randn(rows, k, generator=gen) * 2, dim=-1)
+        # Split row 0's leading candidate across duplicate ids before sampling,
+        # then mark ~20% of real-row candidates out-of-vocab (non-zero mass) and
+        # drop some real drafts to -1.
+        cand_ids[0, 1] = cand_ids[0, 0]
+        cand_probs[0, :2] = cand_probs[0, 0] * 0.5
+        pick = torch.multinomial(cand_probs, 1, generator=gen).squeeze(-1)
+        drafts = cand_ids.gather(-1, pick.unsqueeze(-1)).squeeze(-1)
+        oob = torch.rand(real, k, generator=gen) < 0.2
+        oob_vals = torch.where(torch.rand(real, k, generator=gen) < 0.5, -1, vocab)
+        cand_ids[:real] = torch.where(oob, oob_vals, cand_ids[:real])
+        cand_ids[real:] = torch.randint(-2, vocab + 2, (num_padding, k), generator=gen)
+        drafts[:real] = torch.where(
+            torch.rand(real, generator=gen) < 0.15, -1, drafts[:real]
+        )
+        drafts[real:] = -1
+        in_vocab = (cand_ids >= 0) & (cand_ids < vocab)
+        dense_q = torch.zeros(rows, vocab).scatter_add(
+            -1,
+            torch.where(in_vocab, cand_ids, 0),
+            torch.where(in_vocab, cand_probs, 0.0),
+        )
+        target_logits = torch.randn(rows, vocab, generator=gen) * 2
+        # Keep token 0 just above token 1 so any OOB leak to id 0 flips recovery.
+        target_logits[:, :2] = torch.tensor([2.1, 2.0])
+        common = dict(
+            draft_token_ids=drafts.to(torch.int32).to(device),
+            num_draft_tokens=num_draft_tokens,
+            target_logits=target_logits.to(device),
+            bonus_token_ids=bonus_token_ids,
+            segment_ids=segment_ids,
+            group_indices=group_indices,
+            max_draft_tokens=max(num_drafts),
+            temperatures=torch.where(
+                torch.rand(rows, 1, generator=gen) < 0.25, 0.0, 0.8
+            ).to(device),
+            top_k=torch.randint(0, 8, (rows, 1), generator=gen, dtype=torch.int32).to(
+                device
+            ),
+            top_p=torch.where(torch.rand(rows, 1, generator=gen) < 0.5, 0.85, 1.0).to(
+                device
+            ),
+            accept_u=torch.rand(rows, generator=gen).to(device),
+            recover_u=torch.rand(rows, vocab, generator=gen).to(device),
+            do_sampling=True,
+            apply_topk_topp=apply_topk_topp,
+        )
+        sparse_out = sampler(
+            **common,
+            draft_probs=SparseDraftProbs(
+                cand_ids.to(ids_dtype).to(device), cand_probs.to(device)
+            ),
+        )
+        assert torch.equal(
+            sparse_out, sampler(**common, draft_probs=dense_q.to(device))
+        )
+        differs_from_one_hot |= not torch.equal(sparse_out, sampler(**common))
+    assert differs_from_one_hot
