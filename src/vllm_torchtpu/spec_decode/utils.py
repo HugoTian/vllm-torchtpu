@@ -37,6 +37,7 @@ from vllm_torchtpu.utils import synchronize_tensors
 
 logger = init_logger(__name__)
 
+
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
     from vllm.model_executor.models.interfaces import SupportsMultiModal
@@ -44,6 +45,13 @@ if TYPE_CHECKING:
     from vllm_torchtpu.layers.core.attention_metadata import (
         AttentionMetadataBuilderContext,
     )
+
+
+def verify_window_len(spec_config: Any) -> int:
+    """Query length of a full speculative verify window: the last accepted
+    token plus K drafts."""
+    return spec_config.num_speculative_tokens + 1
+
 
 _DEFAULT_DRAFT_SEQUENCE_LAYOUT_PLAN = AllSequenceLayoutPlanner().prepare_dummy(
     num_tokens=0,
