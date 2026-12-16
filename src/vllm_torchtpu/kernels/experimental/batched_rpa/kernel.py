@@ -149,6 +149,23 @@ def calculate_and_store_out(
             jax.lax.cond(is_last_k, _stage_lse, lambda *_: None, b, m_val, l_val)
 
 
+def _swar_u32_to_fp8(data_u32: jax.Array) -> jax.Array:
+    """9-op SWAR unpack of half-split 4-bit TurboQuant words to `fp8_e4m3fn`."""
+    sign_lo = (data_u32 & jnp.uint32(0x08080808)) << jnp.uint32(4)
+    mag_lo = data_u32 & jnp.uint32(0x07070707)
+    fp8_lo = sign_lo | (mag_lo * jnp.uint32(3) + jnp.uint32(0x02020202))
+    sign_hi = data_u32 & jnp.uint32(0x80808080)
+    mag_hi = (data_u32 >> jnp.uint32(4)) & jnp.uint32(0x07070707)
+    fp8_hi = sign_hi | (mag_hi * jnp.uint32(3) + jnp.uint32(0x02020202))
+    return jnp.concatenate(
+        [
+            pltpu.bitcast(fp8_lo, jnp.float8_e4m3fn),
+            pltpu.bitcast(fp8_hi, jnp.float8_e4m3fn),
+        ],
+        axis=0,
+    )
+
+
 def get_scale_factors(
     k: jax.Array,
     v: jax.Array,
@@ -555,9 +572,12 @@ def rpa_body(
     # We use strided_load to avoid the expensive transpose.
     k_b = []
     v_b = []
+    k_scale_b: list[jax.Array] = []
+    v_scale_b: list[jax.Array] = []
 
     if cfgs.serve.kv_layout == configs.KVLayout.SEQ_ALONG_LANE:
         pack_dim = cfgs.aligned_kv_head_dim // cfgs.serve.packing_kv
+        data_words = cfgs.model.head_dim // 8
         token = (
             lax.broadcasted_iota(jnp.int32, (pack_dim, cfgs.bkv_sz), 1)
             if cfgs.serve.mask_invalid_v
@@ -571,6 +591,8 @@ def rpa_body(
             )
             ks = []
             vs = []
+            ks_sc = []
+            vs_sc = []
             for kv_head in range(cfgs.model.num_kv_heads):
                 k_slice = kv_in_vref.at[b_idx, kv_head * 2].bitcast(jnp.uint32)
                 v_slice = kv_in_vref.at[b_idx, kv_head * 2 + 1].bitcast(jnp.uint32)
@@ -591,7 +613,23 @@ def rpa_body(
                         jnp.zeros_like(v_head_u32[:, : cfgs.bkv_sz]),
                     )
 
-                if cfgs.serve.dtype_kv == jnp.uint8:
+                if cfgs.serve.turboquant:
+                    k_u32 = k_head_u32[:, : cfgs.bkv_sz]
+                    v_u32 = v_head_u32[:, : cfgs.bkv_sz]
+                    ks.append(_swar_u32_to_fp8(k_u32[:data_words]))
+                    vs.append(_swar_u32_to_fp8(v_u32[:data_words]))
+                    # Co-located bf16 scale sits in the low 16 bits of word
+                    # `data_words`; slice an 8-sublane tile so bitcast stays
+                    # VREG-aligned and skip `get_scale_factors`.
+                    k_sc = pltpu.bitcast(
+                        k_u32[data_words : data_words + 8], jnp.bfloat16
+                    )[0:1, :].astype(jnp.float32)
+                    v_sc = pltpu.bitcast(
+                        v_u32[data_words : data_words + 8], jnp.bfloat16
+                    )[0:1, :]
+                    ks_sc.append(k_sc)
+                    vs_sc.append(v_sc)
+                elif cfgs.serve.dtype_kv == jnp.uint8:
                     fp4 = jnp.float4_e2m1fn
                     k_head = pltpu.bitcast(k_head_u32, fp4)[:, : cfgs.bkv_sz]
                     v_head = pltpu.bitcast(v_head_u32, fp4)[:, : cfgs.bkv_sz]
@@ -607,6 +645,9 @@ def rpa_body(
 
             k_b.append(jnp.stack(ks, axis=0))
             v_b.append(jnp.stack(vs, axis=0))
+            if cfgs.serve.turboquant:
+                k_scale_b.append(jnp.stack(ks_sc, axis=0))
+                v_scale_b.append(jnp.stack(vs_sc, axis=0))
     else:
         token = None
         if cfgs.serve.mask_invalid_v:
@@ -645,7 +686,13 @@ def rpa_body(
     k = jnp.stack(k_b, axis=0)
     v = jnp.stack(v_b, axis=0)
 
-    k, v, k_scale, v_scale = get_scale_factors(k, v, cfgs=cfgs)
+    if cfgs.serve.turboquant:
+        k_scale = jnp.stack(k_scale_b, axis=0)
+        v_scale = jnp.stack(v_scale_b, axis=0).reshape(
+            cfgs.batch_size, cfgs.model.num_kv_heads, cfgs.bkv_sz
+        )
+    else:
+        k, v, k_scale, v_scale = get_scale_factors(k, v, cfgs=cfgs)
 
     # Step 3: Perform compute.
     m_val = m_scratch_ref[...]

@@ -959,3 +959,96 @@ def dequant_mla_latent_ref(
         norm_bytes[:, 1:2].astype(jnp.uint32),
     )
     return rotate(vals * norm, jnp.asarray(tables.hadamard))
+
+
+# ======================================================================================
+# GQA Batched RPA TurboQuant (SWAR float8_e4m3fn + per-token bf16 norm)
+# ======================================================================================
+
+GQA_TURBOQUANT_PRESETS: tuple[Literal["turboquant_4bit_nc"], ...] = (
+    "turboquant_4bit_nc",
+)
+
+
+@functools.cache
+def make_swar_fp8_tables(head_dim: int) -> TQTables:
+    """Builds Hadamard and SWAR `float8_e4m3fn` threshold tables for `head_dim`."""
+    if head_dim <= 0 or (head_dim & (head_dim - 1)) != 0 or head_dim % 8 != 0:
+        raise ValueError(
+            "SWAR FP8 TurboQuant requires power-of-2 head_dim divisible by 8, "
+            f"got {head_dim}."
+        )
+    levels = np.concatenate([-_MLA_FP8_POS_LEVELS[::-1], _MLA_FP8_POS_LEVELS])
+    dim_scale = np.float32(MLA_TQ_FP8_SCALE * math.sqrt(MLA_TQ_LATENT_DIM / head_dim))
+    sorted_c = np.sort((levels * dim_scale).astype(np.float32))
+    return TQTables(
+        hadamard=hadamard_matrix(head_dim),
+        centroids=sorted_c,
+        midpoints=((sorted_c[:-1] + sorted_c[1:]) / 2).astype(np.float32),
+    )
+
+
+def quantize_swar_fp8_per_token(
+    x: jax.Array,  # [..., D]
+    tables: TQTables,
+) -> tuple[jax.Array, jax.Array]:
+    """`x` -> (`u8[..., D // 2]` packed 4-bit codes, `bf16[...]` per-token norm).
+
+    Byte `i` holds sign-magnitude code `i` in its low nibble and code
+    `D // 2 + i` in its high nibble (bit 3 sign, bits 0..2 magnitude `0..7`).
+    """
+    head_dim = x.shape[-1]
+    half = head_dim // 2
+    x_f32 = x.astype(jnp.float32)
+    norm = jnp.sqrt(jnp.sum(x_f32 * x_f32, axis=-1, keepdims=True))
+    rot = rotate(x_f32 / (norm + _KEY_NORM_EPS), jnp.asarray(tables.hadamard))
+    half_levels = 1 << (MLA_TQ_BITS - 1)
+    m0, m1, m2, m3, m4, m5, m6 = (float(m) for m in tables.midpoints[half_levels:])
+    abs_rot = jnp.abs(rot)
+    b2 = abs_rot >= m3
+    b1 = abs_rot >= jnp.where(b2, m5, m1)
+    b0 = abs_rot >= jnp.where(
+        b2,
+        jnp.where(b1, m6, m4),
+        jnp.where(b1, m2, m0),
+    )
+    mag_idx = (
+        (b2.astype(jnp.uint8) << jnp.uint8(2))
+        | (b1.astype(jnp.uint8) << jnp.uint8(1))
+        | b0.astype(jnp.uint8)
+    )
+    s0, s1, s2, s3, s4, s5, s6, s7 = (float(v * v) for v in _MLA_FP8_POS_LEVELS)
+    c_sq_elem = jnp.where(
+        b2,
+        jnp.where(b1, jnp.where(b0, s7, s6), jnp.where(b0, s5, s4)),
+        jnp.where(b1, jnp.where(b0, s3, s2), jnp.where(b0, s1, s0)),
+    )
+    c_sq = jnp.sum(c_sq_elem, axis=-1, keepdims=True)
+    codes = mag_idx | jnp.where(rot < 0.0, jnp.uint8(half_levels), jnp.uint8(0))
+    scale = (norm * jax.lax.rsqrt(c_sq + _CENTROID_NORM_EPS)).astype(jnp.bfloat16)
+    packed = codes[..., :half] | (codes[..., half:] << jnp.uint8(4))
+    return packed, scale[..., 0]
+
+
+def dequant_swar_fp8_per_token_ref(
+    packed: jax.Array,  # [..., D // 2] uint8
+    scale: jax.Array,  # [...] bfloat16
+    tables: TQTables,
+) -> jax.Array:
+    """Pure-jnp reference: original-basis `f32[..., D]` reconstruction."""
+    lead = packed.shape[:-1]
+    half = packed.shape[-1]
+    codes_u32 = jax.lax.bitcast_convert_type(
+        packed.reshape(*lead, half // 4, 4), jnp.uint32
+    )
+    fp8_lo, fp8_hi = unpack_mla_fp8_nibbles_u32(codes_u32)
+    vals_lo = jax.lax.bitcast_convert_type(fp8_lo, jnp.float8_e4m3fn).reshape(
+        *lead, half
+    )
+    vals_hi = jax.lax.bitcast_convert_type(fp8_hi, jnp.float8_e4m3fn).reshape(
+        *lead, half
+    )
+    vals = jnp.concatenate([vals_lo, vals_hi], axis=-1).astype(jnp.float32)
+    return rotate(
+        vals * scale[..., jnp.newaxis].astype(jnp.float32), jnp.asarray(tables.hadamard)
+    )

@@ -440,6 +440,7 @@ def sharded_ragged_paged_attention(
     use_causal_mask: bool = True,
     kv_layout: batched_rpa_configs.KVLayout | None = None,
     chunk_prefill_size: int | None = None,
+    turboquant_preset: str | None = None,
 ):
     """Shards along KV heads.
 
@@ -536,6 +537,33 @@ def sharded_ragged_paged_attention(
         block_kwargs["chunk_prefill_size"] = chunk_prefill_size
 
     def _ragged_paged_attention(*args):
+        if turboquant_preset is not None:
+            q_in, k_in, v_in, kv_cache_in, *rest = args
+            tables = tq.make_swar_fp8_tables(q_in.shape[-1])
+            h_mat = jnp.asarray(tables.hadamard)
+            q_rot = tq.rotate(q_in, h_mat).astype(q_in.dtype)
+            k_u8, k_sc = tq.quantize_swar_fp8_per_token(k_in, tables)
+            v_u8, v_sc = tq.quantize_swar_fp8_per_token(v_in, tables)
+            o_rot, new_kv_cache = func(
+                q_rot,
+                k_u8,
+                v_u8,
+                kv_cache_in,
+                *rest,
+                sm_scale=sm_scale,
+                sliding_window=attention_chunk_size,
+                use_per_token_scale=True,
+                per_token_scale_dtype=jnp.bfloat16,
+                dynamic_k_scale=k_sc,
+                dynamic_v_scale=v_sc,
+                turboquant=True,
+                soft_cap=soft_cap,
+                skip_kv_update=skip_kv_update,
+                use_causal_mask=use_causal_mask,
+                **layout_kwargs,
+                **block_kwargs,
+            )
+            return tq.rotate(o_rot, h_mat).astype(o_rot.dtype), new_kv_cache
         return func(
             *args,
             sm_scale=sm_scale,
@@ -716,6 +744,7 @@ def attention(
     use_causal_mask: bool = True,
     kv_layout: batched_rpa_configs.KVLayout | None = None,
     chunk_prefill_size: int | None = None,
+    turboquant_preset: str | None = None,
 ) -> tuple[jax.Array, jax.Array]:
     # T: seq_len
     # N: num_heads
@@ -762,6 +791,7 @@ def attention(
         kv_block_cap=kv_block_cap,
         use_causal_mask=use_causal_mask,
         chunk_prefill_size=chunk_prefill_size,
+        turboquant_preset=turboquant_preset,
     )
 
     return kv_cache, output

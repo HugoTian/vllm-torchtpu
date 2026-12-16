@@ -179,6 +179,7 @@ class ServingConfigs:
     return_lse: bool = False
     skip_kv_update: bool = False
     mask_invalid_v: bool | None = None
+    turboquant: bool = False
 
     def __post_init__(self):
         if self.mask_invalid_v is None:
@@ -629,6 +630,21 @@ class RpaConfigs:
                     "Expected scale_k and scale_v to be None when per_token_scale is"
                     " True."
                 )
+
+        if self.serve.turboquant and (
+            self.serve.dtype_kv != jnp.uint8
+            or not self.serve.per_token_scale
+            or self.serve.per_token_scale_dtype != jnp.bfloat16
+            or self.serve.kv_layout != KVLayout.SEQ_ALONG_LANE
+            or self.model.head_dim < 64
+            or self.model.head_dim % 64 != 0
+        ):
+            raise ValueError(
+                "turboquant requires dtype_kv=uint8, per_token_scale=True, "
+                "per_token_scale_dtype=bfloat16, kv_layout=SEQ_ALONG_LANE, "
+                f"and head_dim >= 64 divisible by 64; got {self.serve=} "
+                f"{self.model.head_dim=}."
+            )
 
         if not (
             jnp.int32
