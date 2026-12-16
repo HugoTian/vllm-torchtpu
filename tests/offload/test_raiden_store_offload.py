@@ -5592,6 +5592,22 @@ class TestExternalPrefixProbe(unittest.TestCase):
         )
         self.assertTrue(all(not c.args[2] for c in lookups))  # pin_found=False
 
+    def test_storage_and_peer_keys_end_the_count_on_a_global_manager(self):
+        # Key 0 on host, key 1 only in the storage tier, key 2 only on a peer.
+        # The store answers storage hits past the first host miss, so only a
+        # host-or-HBM status may count; the registry is never asked, since
+        # `schedule()` must not wait on it.
+        manager = make_global_manager(self.store)
+        seed_host_entries(self.store, _key(0))
+        seed_storage_entries(self.store, _key(1))
+        seed_global_entries(self.store, _key(2))
+        keys = [_key(n) for n in range(4)]
+        self.assertEqual(manager.count_resident_prefix(keys), 1)
+        lookups = self.store.calls_named("lookup")
+        self.assertTrue(lookups)
+        self.assertTrue(all(not c.args[1] for c in lookups))  # enable_global=False
+        self.assertTrue(all(not c.args[2] for c in lookups))  # pin_found=False
+
     def test_cold_prompt_costs_one_small_probe(self):
         keys = [_key(n) for n in range(64)]
         self.assertEqual(self.manager.count_resident_prefix(keys), 0)
@@ -5697,12 +5713,13 @@ class TestExternalPrefixProbe(unittest.TestCase):
         sched = self._scheduler([self._group(hashes_per_chunk=4)])
         req = self._request(num_tokens=6 * 128 + 5, num_hashes=4 * 6)
         self.assertEqual(sched.peek_external_prefix_tokens(req, 2 * 128), 3 * 128)
-        # A local hit inside a chunk still counts the host chunks from that
-        # chunk on (here to the end of chunk 4): vLLM >= 0.34 hands the
-        # connector the block-aligned hit, and a longer host hit replaces the
-        # local tail.
-        self.assertEqual(sched.peek_external_prefix_tokens(req, 128 + 1), 511)
-        self.assertEqual(sched.peek_external_prefix_tokens(req, 2 * 128 + 32), 352)
+        # A local hit inside a chunk loads nothing (the fine prefix alignment
+        # patch on `_lookup` returns 0 there), so the peek reports 0 and does
+        # not probe the store.
+        self.store.calls.clear()
+        self.assertEqual(sched.peek_external_prefix_tokens(req, 128 + 1), 0)
+        self.assertEqual(sched.peek_external_prefix_tokens(req, 2 * 128 + 32), 0)
+        self.assertFalse(self.store.calls_named("lookup"))
 
     def test_peek_groups_with_different_chunk_sizes(self):
         # Group 0: one hash per 128-token chunk, chunks 0..5 on the host.

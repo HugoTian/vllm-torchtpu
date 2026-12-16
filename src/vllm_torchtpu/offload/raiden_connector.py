@@ -379,8 +379,10 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         Side-effect free (see `ExternalPrefixProbe`). Prefix groups only: if
         any offloaded group has a window (a sliding-window group, or a Mamba
         group, whose window is one chunk) the estimate is 0, since its hit is a
-        suffix window that this probe does not model. That check runs before
-        the first store probe.
+        suffix window that this probe does not model. The estimate is also 0
+        when a group keys a chunk by several hashes and `num_local_tokens`
+        ends inside a chunk, matching the load-side `_lookup`. Both checks run
+        before the first store probe.
         """
         # vLLM >= 0.34 bounds cache reads per request (prefix_cache_hit_limit:
         # 0 for skip_reading_prefix_cache, the first scored row for prompt
@@ -396,6 +398,14 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             if not group_config.is_eagle_group
         ]
         if any(g.sliding_window_size_in_chunks is not None for g in group_configs):
+            return 0
+        # `_patch_vllm_offload_fine_prefix_alignment` makes `_lookup` load
+        # nothing when a fine local hit ends inside a multi-hash chunk; report
+        # the same 0 here so the scheduler never counts tokens it cannot load.
+        if any(
+            g.hashes_per_chunk > 1 and num_local_tokens % g.tokens_per_chunk
+            for g in self.config.kv_group_configs
+        ):
             return 0
         hit_end: int | None = None
         for group_config in group_configs:
